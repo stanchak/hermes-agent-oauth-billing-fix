@@ -1,0 +1,259 @@
+From 22a12c65de383764555edef14e2270ef2b9b0cf6 Mon Sep 17 00:00:00 2001
+From: Chris Stanchak <stanchak@gmail.com>
+Date: Tue, 30 Jun 2026 23:39:24 -0500
+Subject: [PATCH] fix(anthropic): keep subscription OAuth requests off
+ extra-usage billing
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Cherry-picked from two open upstream PRs that fix the "OAuth requests get
+billed as extra usage instead of included subscription quota" bug:
+
+- PR #23361: encode concrete tool_choice tool names with the same
+  mcp__ double-underscore wire transform already applied to the tools
+  array (PR #47723, merged) — a raw tool_choice name on the OAuth path
+  caused Anthropic to reject with 400 "tool_choice not in tools", and
+  more importantly a mismatched/raw tool_choice is itself a third-party
+  fingerprint the OAuth billing classifier flags.
+
+- PR #53213: cap non-Claude-Code system prompt content on the OAuth
+  path (HERMES_OAUTH_SYSTEM_BUDGET, default 3000 chars) — bisection
+  against the live API showed Anthropic's subscription classifier
+  flips to overage billing once cumulative app-specific system prompt
+  content crosses ~4-4.5k chars, regardless of total length or
+  max_tokens. Also restores auxiliary Anthropic calls (title gen,
+  vision, compression, skills_hub, mcp) falling back to
+  resolve_anthropic_token() when the credential pool's only entry is
+  transiently marked exhausted by an earlier 429 — previously this
+  silently broke all auxiliary tasks until a manual `hermes auth reset`.
+
+Both PRs are open/unmerged upstream as of this commit. Local-only patch
+until they land; rebase onto origin/main and drop this commit once
+merged.
+---
+ agent/anthropic_adapter.py            | 69 +++++++++++++++++++----
+ agent/auxiliary_client.py             | 11 +++-
+ tests/agent/test_anthropic_adapter.py | 81 +++++++++++++++++++++++++++
+ 3 files changed, 148 insertions(+), 13 deletions(-)
+
+diff --git a/agent/anthropic_adapter.py b/agent/anthropic_adapter.py
+index e4d1d5ac12..6ad5ae87fd 100644
+--- a/agent/anthropic_adapter.py
++++ b/agent/anthropic_adapter.py
+@@ -375,6 +375,25 @@ _CLAUDE_CODE_SYSTEM_PREFIX = "You are Claude Code, Anthropic's official CLI for
+ _MCP_TOOL_PREFIX = "mcp__"
+ 
+ 
++def _to_oauth_wire_name(name: str) -> str:
++    """Encode a tool name for the Claude-Code OAuth wire.
++
++    Anthropic's OAuth billing classifier treats a single-underscore ``mcp_``
++    tool name as a third-party-app fingerprint and rejects the request with
++    HTTP 400 "Third-party apps now draw from extra usage, not plan limits".
++    Promote every leading ``mcp_`` to ``mcp__`` and prefix bare native tool
++    names so NOTHING on the wire carries a single-underscore ``mcp_``.
++
++    Idempotent on already-encoded names. See PR #47723.
++    """
++    if name.startswith("mcp__"):
++        return name  # already correct, don't double-prefix
++    if name.startswith("mcp_"):
++        # single-underscore native MCP tool -> promote to double
++        return "mcp__" + name[len("mcp_"):]
++    return _MCP_TOOL_PREFIX + name  # bare name -> mcp__<name>
++
++
+ def _get_claude_code_version() -> str:
+     """Lazily detect the installed Claude Code version when OAuth headers need it."""
+     global _claude_code_version_cache
+@@ -2491,6 +2510,39 @@ def build_anthropic_kwargs(
+                 text = text.replace("Nous Research", "Anthropic")
+                 block["text"] = text
+ 
++        # 2b. Cap Hermes-specific system text on OAuth/subscription auth.
++        #     Anthropic's OAuth billing classifier flags long app-specific
++        #     prompts (skill_manage, session_search, Computer Use, mid-turn
++        #     steering, …) as "raw API usage" and bills them as overage —
++        #     returning HTTP 429 "monthly spend limit" once a cumulative
++        #     ~4k-char threshold of non-Claude-Code instructions is crossed
++        #     (proven by bisection; generic text of equal length passes).
++        #     Keep the Claude Code identity block (index 0) intact and trim
++        #     the remaining system text to stay under the threshold so the
++        #     request is billed as included subscription usage.
++        #     Tunable: HERMES_OAUTH_SYSTEM_BUDGET=N chars (0 disables).
++        import os as _os
++        try:
++            _sys_budget = int(_os.environ.get("HERMES_OAUTH_SYSTEM_BUDGET", "3000"))
++        except (TypeError, ValueError):
++            _sys_budget = 3000
++        if _sys_budget > 0 and isinstance(system, list) and len(system) > 1:
++            _remaining = _sys_budget
++            for _blk in system[1:]:
++                if not (isinstance(_blk, dict) and _blk.get("type") == "text"):
++                    continue
++                _t = _blk.get("text", "")
++                if len(_t) <= _remaining:
++                    _remaining -= len(_t)
++                    continue
++                # Trim at the last paragraph/line break before the budget so
++                # we don't cut mid-sentence; fall back to a hard cut.
++                _cut = _t.rfind("\n", 0, _remaining)
++                if _cut < _remaining // 2:
++                    _cut = _remaining
++                _blk["text"] = _t[:_cut].rstrip()
++                _remaining = 0
++
+         # 3. Normalize tool names so NOTHING goes on the OAuth wire with a
+         #    single-underscore ``mcp_`` prefix.  Anthropic's subscription/OAuth
+         #    billing classifier treats a single-underscore ``mcp_`` tool name as
+@@ -2509,14 +2561,6 @@ def build_anthropic_kwargs(
+         #    so any session with an MCP server configured still tripped the
+         #    classifier. normalize_response reverses both forms via registry
+         #    lookup so the dispatcher still sees the original name. GH-25255.
+-        def _to_oauth_wire_name(name: str) -> str:
+-            if name.startswith("mcp__"):
+-                return name  # already correct, don't double-prefix
+-            if name.startswith("mcp_"):
+-                # single-underscore native MCP tool -> promote to double
+-                return "mcp__" + name[len("mcp_"):]
+-            return _MCP_TOOL_PREFIX + name  # bare name -> mcp__<name>
+-
+         if anthropic_tools:
+             for tool in anthropic_tools:
+                 if "name" in tool:
+@@ -2554,8 +2598,13 @@ def build_anthropic_kwargs(
+             # Anthropic has no tool_choice "none" — omit tools entirely to prevent use
+             kwargs.pop("tools", None)
+         elif isinstance(tool_choice, str):
+-            # Specific tool name
+-            kwargs["tool_choice"] = {"type": "tool", "name": tool_choice}
++            # Specific tool name. On the OAuth wire the named tool must match
++            # the encoded name in ``tools`` (the _to_oauth_wire_name pass
++            # above), otherwise Anthropic rejects the call with 400
++            # "tool_choice not in tools". Idempotent on already-encoded names;
++            # non-OAuth callers get the raw name unchanged.
++            name = _to_oauth_wire_name(tool_choice) if is_oauth else tool_choice
++            kwargs["tool_choice"] = {"type": "tool", "name": name}
+ 
+     # Map reasoning_config to Anthropic's thinking parameter.
+     # Claude 4.6+ models use adaptive thinking + output_config.effort.
+diff --git a/agent/auxiliary_client.py b/agent/auxiliary_client.py
+index c24cc972a2..c98a02d1b6 100644
+--- a/agent/auxiliary_client.py
++++ b/agent/auxiliary_client.py
+@@ -2296,11 +2296,16 @@ def _try_anthropic(explicit_api_key: str = None) -> Tuple[Optional[Any], Optiona
+         return None, None
+ 
+     pool_present, entry = _select_pool_entry("anthropic")
+-    if pool_present:
+-        if entry is None:
+-            return None, None
++    if pool_present and entry is not None:
+         token = explicit_api_key or _pool_runtime_api_key(entry)
+     else:
++        # Pool absent, OR present but no entry currently available (e.g. the
++        # only entry is an OAuth credential transiently marked "exhausted" by
++        # earlier 429s). Fall back to the resolved OAuth/setup token so
++        # auxiliary tasks (title generation, vision, compression, …) keep
++        # working off the subscription instead of failing with "no API key
++        # found". Without this fallback a single 429 disables all auxiliary
++        # anthropic calls until the pool status is manually reset.
+         entry = None
+         token = explicit_api_key or resolve_anthropic_token()
+     if not token:
+diff --git a/tests/agent/test_anthropic_adapter.py b/tests/agent/test_anthropic_adapter.py
+index abf3e7e3ff..bac839538c 100644
+--- a/tests/agent/test_anthropic_adapter.py
++++ b/tests/agent/test_anthropic_adapter.py
+@@ -1573,6 +1573,87 @@ class TestBuildAnthropicKwargs:
+         )
+         assert kwargs["max_tokens"] == 64_000
+ 
++    # ------------------------------------------------------------------
++    # OAuth-only hardening: concrete tool_choice wire-name encoding
++    # ------------------------------------------------------------------
++
++    def test_oauth_concrete_tool_choice_gets_wire_name_encoding(self):
++        """When tool_choice names a specific tool on the OAuth path, the name
++        must go through the same ``_to_oauth_wire_name`` transform applied to
++        the tools list (PR #47723) — otherwise Anthropic 400s with
++        ``tool_choice not in tools``.
++        """
++        kwargs = build_anthropic_kwargs(
++            model="claude-opus-4-6",
++            messages=[{"role": "user", "content": "Hi"}],
++            tools=[
++                {"type": "function", "function": {"name": "read_file", "description": "x", "parameters": {"type": "object", "properties": {}}}}
++            ],
++            max_tokens=4096,
++            reasoning_config=None,
++            is_oauth=True,
++            tool_choice="read_file",
++        )
++        # Bare name → mcp__read_file on the wire.
++        assert kwargs["tool_choice"] == {"type": "tool", "name": "mcp__read_file"}
++        # And matches the encoded name in tools (this is the invariant).
++        assert kwargs["tools"][0]["name"] == "mcp__read_file"
++
++    def test_oauth_concrete_tool_choice_promotes_single_mcp_underscore(self):
++        """A single-underscore native MCP tool name passed as ``tool_choice``
++        must be promoted to the double-underscore wire form, matching what
++        PR #47723 does for the tools list.
++        """
++        kwargs = build_anthropic_kwargs(
++            model="claude-opus-4-6",
++            messages=[{"role": "user", "content": "Hi"}],
++            tools=[
++                {"type": "function", "function": {"name": "mcp_linear_get_issue", "description": "x", "parameters": {"type": "object", "properties": {}}}}
++            ],
++            max_tokens=4096,
++            reasoning_config=None,
++            is_oauth=True,
++            tool_choice="mcp_linear_get_issue",
++        )
++        assert kwargs["tool_choice"] == {
++            "type": "tool",
++            "name": "mcp__linear_get_issue",
++        }
++        assert kwargs["tools"][0]["name"] == "mcp__linear_get_issue"
++
++    def test_oauth_concrete_tool_choice_idempotent_when_already_encoded(self):
++        """Double-underscore-encoded names passed as ``tool_choice`` must not
++        be double-prefixed."""
++        kwargs = build_anthropic_kwargs(
++            model="claude-opus-4-6",
++            messages=[{"role": "user", "content": "Hi"}],
++            tools=[
++                {"type": "function", "function": {"name": "mcp__read_file", "description": "x", "parameters": {"type": "object", "properties": {}}}}
++            ],
++            max_tokens=4096,
++            reasoning_config=None,
++            is_oauth=True,
++            tool_choice="mcp__read_file",
++        )
++        assert kwargs["tool_choice"] == {"type": "tool", "name": "mcp__read_file"}
++
++    def test_non_oauth_concrete_tool_choice_is_raw(self):
++        """Non-OAuth callers (API key, third-party Anthropic-compatible) must
++        get the raw ``tool_choice`` name — the wire encoding is OAuth-only."""
++        kwargs = build_anthropic_kwargs(
++            model="claude-opus-4-6",
++            messages=[{"role": "user", "content": "Hi"}],
++            tools=[
++                {"type": "function", "function": {"name": "read_file", "description": "x", "parameters": {"type": "object", "properties": {}}}}
++            ],
++            max_tokens=4096,
++            reasoning_config=None,
++            is_oauth=False,
++            tool_choice="read_file",
++        )
++        assert kwargs["tool_choice"] == {"type": "tool", "name": "read_file"}
++        assert kwargs["tools"][0]["name"] == "read_file"
++
+ 
+ # ---------------------------------------------------------------------------
+ # Model output limit lookup
+-- 
+2.50.1 (Apple Git-155)
+
